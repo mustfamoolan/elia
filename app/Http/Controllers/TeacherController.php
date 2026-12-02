@@ -357,12 +357,6 @@ class TeacherController extends Controller
 
     public function homework(Request $request)
     {
-        try {
-            app(GeminiService::class)->processUncheckedRecentMessages(25);
-        } catch (\Throwable) {
-            // ignore background scan errors
-        }
-
         $courses = $this->teacherCourses($request);
 
         $status = $request->query('status');
@@ -389,75 +383,7 @@ class TeacherController extends Controller
 
     public function homeworkStore(Request $request)
     {
-        $validated = $request->validate([
-            'course_id' => ['required', 'exists:courses,id'],
-            'subject_id' => ['nullable', 'exists:subjects,id'],
-            'title' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'due_date' => ['nullable', 'date'],
-            'color' => ['nullable', 'string', 'max:20'],
-            'files' => HomeworkStorage::multipleRules(false),
-            'files.*' => HomeworkStorage::fileRules(false),
-        ], [
-            'course_id.required' => 'يرجى اختيار الدورة.',
-            'title.required' => 'يرجى إدخال عنوان الواجب.',
-            'files.*.max' => 'حجم كل ملف يجب أن لا يتجاوز 10 ميغابايت.',
-            'files.*.mimes' => 'يُسمح فقط بملفات PDF والصور وWord.',
-        ]);
-
-        $course = Course::query()->findOrFail($validated['course_id']);
-        $this->authorizeCourse($request, $course);
-
-        $mySubjects = $this->subjectsForTeacherInCourse((int) $request->user()->id, $course);
-        $subjectId = ! empty($validated['subject_id'])
-            ? (int) $validated['subject_id']
-            : $mySubjects->first()?->id;
-
-        $task = DB::transaction(function () use ($validated, $request, $course, $subjectId) {
-            $task = HomeworkTask::create([
-                'course_id' => $course->id,
-                'subject_id' => $subjectId,
-                'teacher_id' => $request->user()->id,
-                'title' => $validated['title'],
-                'description' => $validated['description'] ?? null,
-                'due_date' => $validated['due_date'] ?? null,
-                'source' => 'teacher',
-                'is_class_task' => true,
-                'status' => 'open',
-                'created_by' => $request->user()->id,
-                'color' => $validated['color'] ?? 'blue',
-            ]);
-
-            foreach ($request->file('files', []) as $file) {
-                HomeworkStorage::store($file, $task, null, $request->user());
-            }
-
-            return $task;
-        });
-
-        Notifier::sendToCourse(
-            $course,
-            'واجب جديد: '.$task->title,
-            'أضاف المدرس '.$request->user()->name.' واجباً جديداً في دورة '.$course->name
-                .($task->due_date ? ' — موعد التسليم '.$task->due_date->format('Y-m-d') : '').'.',
-            ['created_by' => $request->user()->id],
-        );
-
-        if (! empty(Eyal::institute()['wa_notify_homework'])) {
-            $course->loadMissing('students.parents');
-            $dueTxt = $task->due_date ? "\n• موعد التسليم: {$task->due_date->format('Y-m-d')}" : '';
-            foreach ($course->students as $st) {
-                WhatsAppService::sendToStudentAndParents(
-                    $st,
-                    "واجب جديد للطالب *{$st->name}*\n• العنوان: {$task->title}\n• الدورة: {$course->name}{$dueTxt}",
-                    'hw-'.$task->id.'-'.$st->id
-                );
-            }
-        }
-
-        return redirect()
-            ->route('teacher.homework.show', $task)
-            ->with('success', 'تم إنشاء الواجب وإشعار الطلاب المشتركين وأولياء أمورهم.');
+        return back()->with('error', 'رفع الواجبات متاح للطلاب وأولياء الأمور فقط؛ دور المدرس مراجعة الواجبات الواردة.');
     }
 
     public function homeworkShow(Request $request, HomeworkTask $task)

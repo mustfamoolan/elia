@@ -9,6 +9,7 @@ use App\Models\HomeworkTask;
 use App\Models\Student;
 use App\Models\Subject;
 use App\Models\User;
+use App\Services\HomeworkUploadService;
 use App\Services\WhatsAppService;
 use App\Support\Eyal;
 use App\Support\HomeworkStorage;
@@ -75,75 +76,10 @@ class HomeworkPortalController extends Controller
 
         abort_unless(in_array($user->role, ['parent', 'student'], true), 403);
 
-        $validated = $request->validate([
-            'student_id' => ['nullable', 'exists:students,id'],
-            'course_id' => ['required', 'exists:courses,id'],
-            'subject_id' => ['nullable', 'exists:subjects,id'],
-            'title' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'due_date' => ['nullable', 'date'],
-            'note' => ['nullable', 'string', 'max:2000'],
-            'file' => HomeworkStorage::fileRules(true),
-        ], [
-            'course_id.required' => 'يرجى اختيار الكورس المشترك به.',
-            'title.required' => 'يرجى إدخال عنوان الواجب.',
-            'file.required' => 'يرجى اختيار ملف أو صورة الواجب.',
-            'file.max' => 'حجم الملف يجب أن لا يتجاوز 10 ميغابايت.',
-            'file.mimes' => 'يُسمح فقط بملفات PDF والصور وWord.',
-        ]);
-
-        $student = $this->resolveStudent($user, $validated['student_id'] ?? null);
-
+        $student = $this->resolveStudent($user, $request->input('student_id') ? (int) $request->input('student_id') : null);
         abort_unless($student, 403);
 
-        // يجب أن يكون الطالب مشتركاً فعلياً بهذا الكورس
-        $course = $student->courses()
-            ->with('subjects')
-            ->where('courses.id', $validated['course_id'])
-            ->first();
-
-        abort_unless($course, 403, 'الطالب غير مشترك في هذا الكورس.');
-
-        Eyal::ensureCurriculumTables();
-
-        // تحديد المادة والمدرس المختص بهذه المادة داخل الكورس تلقائياً
-        $subjectId = ! empty($validated['subject_id']) ? (int) $validated['subject_id'] : null;
-        if (! $subjectId && $course->subjects->count() === 1) {
-            $subjectId = (int) $course->subjects->first()->id;
-        }
-
-        $teacherId = $this->resolveTeacherForCourseSubject($course, $subjectId);
-
-        $task = DB::transaction(function () use ($validated, $student, $course, $subjectId, $teacherId, $user, $request) {
-            $task = HomeworkTask::create([
-                'course_id' => $course->id,
-                'subject_id' => $subjectId,
-                'teacher_id' => $teacherId,
-                'student_id' => $student->id,
-                'title' => $validated['title'],
-                'description' => $validated['description'] ?? null,
-                'due_date' => $validated['due_date'] ?? null,
-                'source' => $user->role === 'parent' ? 'parent' : 'student',
-                'is_class_task' => false,
-                'status' => 'submitted',
-                'created_by' => $user->id,
-                'color' => 'violet',
-            ]);
-
-            $submission = HomeworkSubmission::create([
-                'homework_task_id' => $task->id,
-                'student_id' => $student->id,
-                'submitted_by' => $user->id,
-                'note' => $validated['note'] ?? null,
-                'status' => 'submitted',
-            ]);
-
-            HomeworkStorage::store($request->file('file'), $task, $submission, $user);
-
-            return $task;
-        });
-
-        $this->notifyTeacher($task, $student, $user, 'واجب جديد مرفوع للمراجعة');
+        app(HomeworkUploadService::class)->upload($request, $user, $student);
 
         if ($user->role === 'parent') {
             return redirect(url('/parent?child_id='.$student->id.'&tab=homework'))

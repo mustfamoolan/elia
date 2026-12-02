@@ -16,11 +16,8 @@
 
     <div class="fade-in">
         <div class="mb-4 flex flex-wrap items-center gap-2">
-            <h1 class="text-2xl font-extrabold">الواجبات</h1>
+            <h1 class="text-2xl font-extrabold">الواجبات الواردة</h1>
             <span class="chip bg-primary/5 text-primary/60 mr-auto">{{ $tasks->count() }} واجب</span>
-            <button type="button" class="btn btn-dark btn-sm" data-modal-open="homeworkCreateModal">
-                <x-icon name="plus" :size="14" /> واجب جديد
-            </button>
         </div>
 
         <form method="GET" action="{{ route('teacher.homework') }}" class="card mb-4 flex flex-wrap items-end gap-3 p-4">

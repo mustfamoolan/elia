@@ -48,16 +48,6 @@ class TeacherPortalApiController extends Controller
      */
     public function dashboard(Request $request): JsonResponse
     {
-        if (Cache::add('eyal.gemini.bg_scan_lock', 1, 45)) {
-            dispatch(function (): void {
-                try {
-                    app(GeminiService::class)->processUncheckedRecentMessages(25);
-                } catch (\Throwable) {
-                    // ignore background scan errors
-                }
-            })->afterResponse();
-        }
-
         $user = $request->user()->load('staff');
         $courses = $this->teacherCourses($request);
         $courseIds = $courses->pluck('id');
@@ -528,16 +518,6 @@ class TeacherPortalApiController extends Controller
      */
     public function homework(Request $request): JsonResponse
     {
-        if (Cache::add('eyal.gemini.bg_scan_lock', 1, 45)) {
-            dispatch(function (): void {
-                try {
-                    app(GeminiService::class)->processUncheckedRecentMessages(25);
-                } catch (\Throwable) {
-                    // ignore background scan errors
-                }
-            })->afterResponse();
-        }
-
         $courses = $this->teacherCourses($request);
         $status = $request->query('status');
         $courseFilter = $request->query('course_id', $request->query('course'));
@@ -562,76 +542,15 @@ class TeacherPortalApiController extends Controller
     }
 
     /**
-     * إنشاء واجب جديد لطلاب الدورة
+     * رفع الواجبات متاح للطلاب وأولياء الأمور فقط (المدرس يستلم ويراجع الواجبات)
      * POST /api/v1/teacher/homework
      */
     public function homeworkStore(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'course_id' => ['required', 'exists:courses,id'],
-            'subject_id' => ['nullable', 'exists:subjects,id'],
-            'title' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'due_date' => ['nullable', 'date'],
-            'color' => ['nullable', 'string', 'max:20'],
-            'files' => HomeworkStorage::multipleRules(false),
-            'files.*' => HomeworkStorage::fileRules(false),
-        ]);
-
-        $course = Course::findOrFail($validated['course_id']);
-        $this->authorizeCourse($request, $course);
-
-        $mySubjects = $this->subjectsForTeacherInCourse((int) $request->user()->id, $course);
-        $subjectId = ! empty($validated['subject_id']) ? (int) $validated['subject_id'] : $mySubjects->first()?->id;
-
-        $task = DB::transaction(function () use ($validated, $request, $course, $subjectId) {
-            $task = HomeworkTask::create([
-                'course_id' => $course->id,
-                'subject_id' => $subjectId,
-                'teacher_id' => $request->user()->id,
-                'title' => $validated['title'],
-                'description' => $validated['description'] ?? null,
-                'due_date' => $validated['due_date'] ?? null,
-                'source' => 'teacher',
-                'is_class_task' => true,
-                'status' => 'open',
-                'created_by' => $request->user()->id,
-                'color' => $validated['color'] ?? 'blue',
-            ]);
-
-            foreach ($request->file('files', []) as $file) {
-                HomeworkStorage::store($file, $task, null, $request->user());
-            }
-
-            return $task;
-        });
-
-        Notifier::sendToCourse(
-            $course,
-            'واجب جديد: '.$task->title,
-            'أضاف المدرس '.$request->user()->name.' واجباً جديداً في دورة '.$course->name.'.',
-            ['created_by' => $request->user()->id]
-        );
-
-        if (! empty(Eyal::institute()['wa_notify_homework'])) {
-            $course->loadMissing('students.parents');
-            $dueTxt = $task->due_date ? "\n• موعد التسليم: {$task->due_date->format('Y-m-d')}" : '';
-            foreach ($course->students as $st) {
-                WhatsAppService::sendToStudentAndParents(
-                    $st,
-                    "واجب جديد للطالب *{$st->name}*\n• العنوان: {$task->title}\n• الدورة: {$course->name}{$dueTxt}",
-                    'hw-'.$task->id.'-'.$st->id
-                );
-            }
-        }
-
-        Eyal::flushCache();
-
         return response()->json([
-            'status' => 'success',
-            'message' => 'تم نشر الواجب وإشعار الطلاب وأولياء أمورهم بنجاح.',
-            'task' => $this->formatHomeworkTask($task->load(['course.stage', 'subject', 'files'])),
-        ], 201);
+            'status' => 'error',
+            'message' => 'رفع الواجبات متاح للطلاب وأولياء الأمور فقط؛ يقتصر دور المدرس على استلام الواجبات ومراجعتها.',
+        ], 403);
     }
 
     /**

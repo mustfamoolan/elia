@@ -35,9 +35,6 @@ class ChatController extends Controller
         $institute = Eyal::institute();
         $chatEnabled = (bool) ($institute['chat_enabled'] ?? true);
 
-        // معالجة أي رسائل سابقة غير معالجة من أولياء الأمور أو الطلاب تلقائياً بالذكاء الاصطناعي (مرة واحدة فقط)
-        $this->processUncheckedRecentMessages();
-
         $conversations = $this->loadUserConversations($user, $institute);
 
         // جهات الاتصال المتاحة لبدء محادثة جديدة حسب الصلاحيات (مع الكاش)
@@ -184,11 +181,8 @@ class ChatController extends Controller
         if ($user->isParent() && $conversation->type === 'parent_teacher' && ! ($institute['chat_parent_teacher_enabled'] ?? true)) {
             abort(403, 'تم إيقاف محادثات المدرسين من قبل الإدارة.');
         }
-        if ($conversation->type === 'parents_group') {
-            abort_if(! $user->isAdmin() && ! ($institute['chat_parents_group_enabled'] ?? true), 403, 'الكروب العام غير متاح حالياً.');
-        }
-        if ($conversation->type === 'staff_group') {
-            abort_if(($user->isParent() || $user->isStudent()) || (! $user->isAdmin() && ! ($institute['chat_staff_group_enabled'] ?? true)), 403, 'كروب الكادر التدريسي غير متاح.');
+        if (in_array($conversation->type, ['parents_group', 'staff_group'], true)) {
+            abort(403, 'تم إلغاء الكروبات؛ المحادثات الفردية هي المتاحة فقط.');
         }
 
         $afterId = (int) $request->query('after', 0);
@@ -299,11 +293,8 @@ class ChatController extends Controller
         abort_if($conversation->is_closed, 422, 'تم إغلاق هذه المحادثة.');
 
         $institute = Eyal::institute();
-        if ($conversation->type === 'parents_group') {
-            abort_if(! $user->isAdmin() && ! ($institute['chat_parents_group_enabled'] ?? true), 403, 'الكروب العام مغلق أو غير متاح.');
-        }
-        if ($conversation->type === 'staff_group') {
-            abort_if(($user->isParent() || $user->isStudent()) || (! $user->isAdmin() && ! ($institute['chat_staff_group_enabled'] ?? true)), 403, 'كروب الكادر التدريسي مغلق أو غير متاح.');
+        if (in_array($conversation->type, ['parents_group', 'staff_group'], true)) {
+            abort(403, 'تم إلغاء الكروبات؛ المحادثات الفردية هي المتاحة فقط.');
         }
         if (! $user->isAdmin()) {
             abort_unless($institute['chat_enabled'] ?? true, 403, 'نظام المحادثات متوقف حالياً.');
@@ -656,9 +647,7 @@ class ChatController extends Controller
         $staffGroupEnabled = (bool) ($institute['chat_staff_group_enabled'] ?? true);
 
         return $user->conversations()
-            ->when($user->isParent() || $user->isStudent(), fn ($q) => $q->where('conversations.type', '!=', 'staff_group'))
-            ->when(! $user->isAdmin() && ! $parentsGroupEnabled, fn ($q) => $q->where('conversations.type', '!=', 'parents_group'))
-            ->when($user->isStaff() && ! $staffGroupEnabled, fn ($q) => $q->where('conversations.type', '!=', 'staff_group'))
+            ->whereNotIn('conversations.type', ['parents_group', 'staff_group'])
             ->when(($user->isParent() || $user->isStudent()) && ! $parentTeacherEnabled, fn ($q) => $q->where('conversations.type', '!=', 'parent_teacher'))
             ->when(($user->isParent() || $user->isStudent()) && ! $parentAdminEnabled, fn ($q) => $q->where('conversations.type', '!=', 'parent_admin'))
             ->when($user->isStaff() && ! $parentTeacherEnabled, fn ($q) => $q->where('conversations.type', '!=', 'parent_teacher'))
@@ -728,32 +717,7 @@ class ChatController extends Controller
      */
     private function ensureGroupConversationsForUser(User $user, array $institute): void
     {
-        $parentsGroupEnabled = (bool) ($institute['chat_parents_group_enabled'] ?? true);
-        $staffGroupEnabled = (bool) ($institute['chat_staff_group_enabled'] ?? true);
-
-        // الكروب العام يشمل جميع المستخدمين (أولياء الأمور + الطلاب + الكادر + الإدارة)
-        if ($parentsGroupEnabled || $user->isAdmin()) {
-            $pg = Conversation::firstOrCreate(
-                ['type' => 'parents_group'],
-                ['title' => 'كروب أولياء الأمور والطلاب والكادر', 'creator_id' => $user->id]
-            );
-            ConversationParticipant::firstOrCreate([
-                'conversation_id' => $pg->id,
-                'user_id' => $user->id,
-            ]);
-        }
-
-        // كروب الكادر التدريسي خاص بالمدرسين والإدارة فقط
-        if (($user->isStaff() || $user->isAdmin()) && ($staffGroupEnabled || $user->isAdmin())) {
-            $sg = Conversation::firstOrCreate(
-                ['type' => 'staff_group'],
-                ['title' => 'كروب الكادر التدريسي والإدارة', 'creator_id' => $user->id]
-            );
-            ConversationParticipant::firstOrCreate([
-                'conversation_id' => $sg->id,
-                'user_id' => $user->id,
-            ]);
-        }
+        // تم إلغاء الكروبات بالكامل والاعتماد على المحادثات الفردية فقط.
     }
 
     /**
@@ -877,8 +841,8 @@ class ChatController extends Controller
             return;
         }
 
-        if (($sender->isParent() && $recipient->isStaff()) || ($sender->isStaff() && $recipient->isParent())) {
-            abort_unless($institute['chat_parent_teacher_enabled'] ?? true, 403, 'المحادثات بين أولياء الأمور والمدرسين معطلة حالياً.');
+        if ((($sender->isParent() || $sender->isStudent()) && $recipient->isStaff()) || ($sender->isStaff() && ($recipient->isParent() || $recipient->isStudent()))) {
+            abort_unless($institute['chat_parent_teacher_enabled'] ?? true, 403, 'المحادثات مع الكادر التدريسي معطلة حالياً.');
 
             return;
         }

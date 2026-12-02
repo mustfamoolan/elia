@@ -8,6 +8,7 @@ use App\Models\HomeworkSubmission;
 use App\Models\HomeworkTask;
 use App\Models\Student;
 use App\Models\User;
+use App\Services\HomeworkUploadService;
 use App\Services\WhatsAppService;
 use App\Support\Eyal;
 use App\Support\HomeworkStorage;
@@ -147,72 +148,18 @@ class StudentPortalApiController extends Controller
             return $this->noStudentResponse();
         }
 
-        $validated = $request->validate([
-            'course_id' => ['required', 'exists:courses,id'],
-            'subject_id' => ['nullable', 'exists:subjects,id'],
-            'title' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'due_date' => ['nullable', 'date'],
-            'note' => ['nullable', 'string', 'max:2000'],
-            'file' => HomeworkStorage::fileRules(true),
-        ], [
-            'course_id.required' => 'يرجى اختيار الكورس.',
-            'title.required' => 'يرجى إدخال عنوان الواجب.',
-            'file.required' => 'يرجى إرفاق ملف أو صورة الواجب.',
-        ]);
-
-        $course = Course::with('subjects')->findOrFail($validated['course_id']);
-        $subjectId = ! empty($validated['subject_id']) ? (int) $validated['subject_id'] : ($course->subjects->count() === 1 ? (int) $course->subjects->first()->id : null);
-
-        $teacherId = DB::table('course_subject')
-            ->where('course_id', $course->id)
-            ->when($subjectId, fn ($q) => $q->where('subject_id', $subjectId))
-            ->whereNotNull('teacher_id')
-            ->value('teacher_id')
-            ?: ($subjectId ? DB::table('subject_teacher')->where('subject_id', $subjectId)->value('teacher_id') : null)
-            ?: $course->teacher_id;
-
-        $task = DB::transaction(function () use ($validated, $studentModel, $course, $subjectId, $teacherId, $user, $request) {
-            $task = HomeworkTask::create([
-                'course_id' => $course->id,
-                'subject_id' => $subjectId,
-                'teacher_id' => $teacherId ? (int) $teacherId : null,
-                'student_id' => $studentModel->id,
-                'title' => $validated['title'],
-                'description' => $validated['description'] ?? null,
-                'due_date' => $validated['due_date'] ?? null,
-                'source' => 'student',
-                'is_class_task' => false,
-                'status' => 'submitted',
-                'created_by' => $user->id,
-                'color' => 'violet',
-            ]);
-
-            $submission = HomeworkSubmission::create([
-                'homework_task_id' => $task->id,
-                'student_id' => $studentModel->id,
-                'submitted_by' => $user->id,
-                'note' => $validated['note'] ?? null,
-                'status' => 'submitted',
-            ]);
-
-            HomeworkStorage::store($request->file('file'), $task, $submission, $user);
-
-            return $task;
-        });
-
-        $this->notifyTeacher($task, $studentModel, $user);
-        Eyal::flushCache();
+        $result = app(HomeworkUploadService::class)->upload($request, $user, $studentModel);
 
         return response()->json([
             'status' => 'success',
             'message' => 'تم رفع الواجب وإرساله إلى مدرس المادة بنجاح.',
-            'task_id' => (int) $task->id,
+            'task_id' => (int) $result['task']->id,
+            'files_count' => $result['files_count'],
         ], 201);
     }
 
     /**
-     * تسليم حل لواجب مطلوب من المدرس
+     * تسليم حل لواجب مطلوب
      * POST /api/v1/student/homework/{task}/submit
      */
     public function submitHomework(Request $request, HomeworkTask $task): JsonResponse
@@ -225,12 +172,28 @@ class StudentPortalApiController extends Controller
 
         $validated = $request->validate([
             'note' => ['nullable', 'string', 'max:2000'],
-            'file' => HomeworkStorage::fileRules(true),
-        ], [
-            'file.required' => 'يرجى إرفاق ملف أو صورة الحل.',
+            'file' => HomeworkStorage::fileRules(false),
+            'files' => HomeworkStorage::multipleRules(false),
+            'files.*' => HomeworkStorage::fileRules(false),
         ]);
 
-        DB::transaction(function () use ($task, $studentModel, $user, $request, $validated) {
+        $uploadedFiles = [];
+        if ($request->hasFile('files')) {
+            foreach ((array) $request->file('files') as $f) {
+                if ($f) {
+                    $uploadedFiles[] = $f;
+                }
+            }
+        }
+        if ($request->hasFile('file')) {
+            $uploadedFiles[] = $request->file('file');
+        }
+
+        if (trim((string) ($validated['note'] ?? '')) === '' && empty($uploadedFiles)) {
+            return response()->json(['status' => 'error', 'message' => 'يرجى كتابة الحل أو إرفاق ملف أو صورة.'], 422);
+        }
+
+        DB::transaction(function () use ($task, $studentModel, $user, $validated, $uploadedFiles) {
             $submission = HomeworkSubmission::updateOrCreate(
                 ['homework_task_id' => $task->id, 'student_id' => $studentModel->id],
                 [
@@ -243,7 +206,9 @@ class StudentPortalApiController extends Controller
                 ],
             );
 
-            HomeworkStorage::store($request->file('file'), $task, $submission, $user);
+            foreach ($uploadedFiles as $f) {
+                HomeworkStorage::store($f, $task, $submission, $user);
+            }
             $task->update(['status' => 'submitted']);
         });
 

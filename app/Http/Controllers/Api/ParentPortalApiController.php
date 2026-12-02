@@ -11,6 +11,7 @@ use App\Models\Stage;
 use App\Models\Student;
 use App\Models\User;
 use App\Services\FcmService;
+use App\Services\HomeworkUploadService;
 use App\Services\WhatsAppService;
 use App\Support\Eyal;
 use App\Support\HomeworkStorage;
@@ -162,86 +163,23 @@ class ParentPortalApiController extends Controller
     public function uploadHomework(Request $request): JsonResponse
     {
         $user = $request->user();
-
-        $validated = $request->validate([
-            'student_id' => ['nullable', 'exists:students,id'],
-            'course_id' => ['required', 'exists:courses,id'],
-            'subject_id' => ['nullable', 'exists:subjects,id'],
-            'title' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'due_date' => ['nullable', 'date'],
-            'note' => ['nullable', 'string', 'max:2000'],
-            'file' => HomeworkStorage::fileRules(true),
-        ], [
-            'course_id.required' => 'يرجى اختيار الكورس المشترك به.',
-            'title.required' => 'يرجى إدخال عنوان الواجب.',
-            'file.required' => 'يرجى اختيار ملف أو صورة الواجب.',
-        ]);
-
-        $student = $this->resolveChildModel($user, $validated['student_id'] ?? null);
+        $student = $this->resolveChildModel($user, $request->input('student_id') ? (int) $request->input('student_id') : null);
         if (! $student) {
             return response()->json(['status' => 'error', 'message' => 'الطالب المحدد غير مرتبط بحسابك.'], 403);
         }
 
-        $course = $student->courses()
-            ->with('subjects')
-            ->where('courses.id', $validated['course_id'])
-            ->first() ?? Course::with('subjects')->find($validated['course_id']);
-
-        if (! $course) {
-            return response()->json(['status' => 'error', 'message' => 'الكورس غير موجود.'], 404);
-        }
-
-        Eyal::ensureCurriculumTables();
-
-        $subjectId = ! empty($validated['subject_id']) ? (int) $validated['subject_id'] : null;
-        if (! $subjectId && $course->subjects->count() === 1) {
-            $subjectId = (int) $course->subjects->first()->id;
-        }
-
-        $teacherId = $this->resolveTeacherForCourseSubject($course, $subjectId);
-
-        $task = DB::transaction(function () use ($validated, $student, $course, $subjectId, $teacherId, $user, $request) {
-            $task = HomeworkTask::create([
-                'course_id' => $course->id,
-                'subject_id' => $subjectId,
-                'teacher_id' => $teacherId,
-                'student_id' => $student->id,
-                'title' => $validated['title'],
-                'description' => $validated['description'] ?? null,
-                'due_date' => $validated['due_date'] ?? null,
-                'source' => 'parent',
-                'is_class_task' => false,
-                'status' => 'submitted',
-                'created_by' => $user->id,
-                'color' => 'violet',
-            ]);
-
-            $submission = HomeworkSubmission::create([
-                'homework_task_id' => $task->id,
-                'student_id' => $student->id,
-                'submitted_by' => $user->id,
-                'note' => $validated['note'] ?? null,
-                'status' => 'submitted',
-            ]);
-
-            HomeworkStorage::store($request->file('file'), $task, $submission, $user);
-
-            return $task;
-        });
-
-        $this->notifyAssignedTeacher($task, $student, $user);
-        Eyal::flushCache();
+        $result = app(HomeworkUploadService::class)->upload($request, $user, $student);
 
         return response()->json([
             'status' => 'success',
             'message' => 'تم رفع الواجب وتوجيهه تلقائياً إلى المدرس المختص بالمادة.',
-            'task_id' => (int) $task->id,
+            'task_id' => (int) $result['task']->id,
+            'files_count' => $result['files_count'],
         ], 201);
     }
 
     /**
-     * تسليم حل لواجب مطلوب من المدرس
+     * تسليم حل لواجب مطلوب
      * POST /api/v1/parent/homework/{task}/submit
      */
     public function submitHomework(Request $request, HomeworkTask $task): JsonResponse
@@ -251,17 +189,33 @@ class ParentPortalApiController extends Controller
         $validated = $request->validate([
             'student_id' => ['nullable', 'exists:students,id'],
             'note' => ['nullable', 'string', 'max:2000'],
-            'file' => HomeworkStorage::fileRules(true),
-        ], [
-            'file.required' => 'يرجى اختيار ملف أو صورة الواجب.',
+            'file' => HomeworkStorage::fileRules(false),
+            'files' => HomeworkStorage::multipleRules(false),
+            'files.*' => HomeworkStorage::fileRules(false),
         ]);
+
+        $uploadedFiles = [];
+        if ($request->hasFile('files')) {
+            foreach ((array) $request->file('files') as $f) {
+                if ($f) {
+                    $uploadedFiles[] = $f;
+                }
+            }
+        }
+        if ($request->hasFile('file')) {
+            $uploadedFiles[] = $request->file('file');
+        }
+
+        if (trim((string) ($validated['note'] ?? '')) === '' && empty($uploadedFiles)) {
+            return response()->json(['status' => 'error', 'message' => 'يرجى كتابة الحل أو إرفاق ملف أو صورة.'], 422);
+        }
 
         $student = $this->resolveChildModel($user, $validated['student_id'] ?? null);
         if (! $student) {
             return response()->json(['status' => 'error', 'message' => 'الطالب غير مرتبط بحسابك.'], 403);
         }
 
-        DB::transaction(function () use ($task, $student, $user, $request, $validated) {
+        DB::transaction(function () use ($task, $student, $user, $validated, $uploadedFiles) {
             $submission = HomeworkSubmission::updateOrCreate(
                 ['homework_task_id' => $task->id, 'student_id' => $student->id],
                 [
@@ -274,7 +228,9 @@ class ParentPortalApiController extends Controller
                 ],
             );
 
-            HomeworkStorage::store($request->file('file'), $task, $submission, $user);
+            foreach ($uploadedFiles as $f) {
+                HomeworkStorage::store($f, $task, $submission, $user);
+            }
             $task->update(['status' => 'submitted']);
         });
 

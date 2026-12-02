@@ -36,17 +36,7 @@ class ChatAndNotificationApiController extends Controller
         Eyal::ensureCurriculumTables();
         Eyal::touchUserPresence((int) $user->id);
 
-        if (Cache::add('eyal.gemini.bg_scan_lock', 1, 45)) {
-            dispatch(function (): void {
-                try {
-                    app(GeminiService::class)->processUncheckedRecentMessages(25);
-                } catch (\Throwable) {
-                    // ignore background scan errors
-                }
-            })->afterResponse();
-        }
-
-        // نستفيد من ChatController لضمان تطابق 100% في الكروبات وجهات الاتصال وإخفاء أرقام الكادر
+        // نستفيد من ChatController لضمان تطابق 100% في المحادثات الفردية وجهات الاتصال وإخفاء أرقام الكادر
         $webChat = app(ChatController::class);
         $reflection = new \ReflectionClass($webChat);
 

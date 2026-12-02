@@ -40,7 +40,7 @@ class HomeworkStorage
         return [
             $required ? 'required' : 'nullable',
             'array',
-            'max:5',
+            'max:8',
         ];
     }
 
